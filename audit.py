@@ -112,8 +112,8 @@ if manifest.exists() or manifest.is_symlink():
             inv["codex"].append(alias)
             source = Path(info["path"]).expanduser()
             target = codex / "skills" / info["link_name"] / "SKILL.md"
-            expected = Path(info.get("root", source.parent)) / "SKILL.md"
-            if target.resolve() != expected.resolve():
+            expected = (Path(info.get("root", source.parent)).expanduser() / "SKILL.md").resolve()
+            if target.resolve() != expected or source.resolve() != expected:
                 add("FAIL", "codex", f"{alias}: native binding points elsewhere")
             if str(source) in pins and pins[str(source)] != info["sha256"]:
                 add("FAIL", "codex", f"{alias}: conflicting pins")
@@ -166,13 +166,28 @@ if settings.exists():
     for cmd in find_commands(sj.get("hooks", {})):
         inv["hooks"].append(cmd[:60])
         try:
+            # Mark literal home prefixes as relative before shlex removes quotes.
+            cmd = re.sub(r"""(?<!\S)('(?=\$(?:HOME|\{HOME\})/)|['"](?=~/))""", r"\1./", cmd)
             tokens = shlex.split(cmd)
         except ValueError:
             add("FAIL", "hooks", "malformed shell quoting")
             continue
-        paths = [Path(os.path.expandvars(tok)).expanduser() for tok in tokens
-                 if tok.startswith(("/", "./", "../", "~/", "$HOME/", "$"+"{HOME}/"))
-                 and tok != "/dev/null"]
+        executable = Path(tokens[0]).name if tokens else ""
+        interpreter = re.fullmatch(r"python[\d.]*|node|bash|sh|zsh|ruby|perl", executable)
+        if interpreter:
+            while len(tokens) > 1 and re.fullmatch(r"-[IBu]+", tokens[1]) and executable.startswith("python"):
+                tokens.pop(1)
+            if len(tokens) < 2 or tokens[1].startswith("-"):
+                add("WARN", "hooks", "inline command or no resolvable script")
+                continue
+            tokens = tokens[:2]  # later arguments are not hook scripts
+        paths = []
+        for i, tok in enumerate(tokens):
+            if tok.startswith(("$HOME/", "${HOME}/")):
+                tok = str(HOME) + tok[tok.index("/"):]
+            if tok != "/dev/null" and (tok.startswith(("/", "./", "../", "~/")) or
+                                       (i == 1 and interpreter) or (i == 0 and "/" in tok)):
+                paths.append(Path(tok).expanduser())
         missing = [str(p) for p in paths if not p.exists()]
         if missing:
             add("FAIL", "hooks", f"missing local file {missing}")

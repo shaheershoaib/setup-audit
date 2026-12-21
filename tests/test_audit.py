@@ -35,7 +35,7 @@ class AuditTest(unittest.TestCase):
 
     def audit(self, *args):
         return subprocess.run([sys.executable, str(ROOT / "audit.py"), *args], text=True,
-                              capture_output=True, env=dict(os.environ, HOME=str(self.home)))
+                              cwd=self.home, capture_output=True, env=dict(os.environ, HOME=str(self.home)))
 
     def test_both_hosts_quoted_path_and_nested_skills(self):
         r = self.audit()
@@ -75,9 +75,37 @@ class AuditTest(unittest.TestCase):
         self.script.unlink()
         self.assertEqual(self.audit().returncode, 1)
 
+    def test_relative_and_quoted_hook_scripts(self):
+        (self.home / "hooks").mkdir()
+        (self.home / "hooks/ok.py").touch()
+        for script, status in [("hooks/gone.py", 1), ("hooks/ok.py", 0),
+                               ("-I -B hooks/gone.py", 1), ("-B -I hooks/ok.py", 0),
+                               ("'$HOME/my hook.py'", 1), ('"$HOME/my hook.py"', 0),
+                               (f"'{self.script}'", 0)]:
+            with self.subTest(script=script):
+                (self.cc / "settings.json").write_text(json.dumps(
+                    {"hooks": [{"command": f'"{sys.executable}" {script}'}]}))
+                r = self.audit()
+                self.assertEqual(r.returncode, status, r.stdout + r.stderr)
+                self.assertEqual("[hooks]" in r.stdout, bool(status), r.stdout)
+
     def test_manifest_drift_fails(self):
         self.file.write_text(self.file.read_text() + "updated")
         self.assertEqual(self.audit().returncode, 1)
+
+    def test_native_binding_must_match_pinned_source_even_with_root(self):
+        other = self.home / "other"
+        other.mkdir()
+        (other / "SKILL.md").write_text(self.file.read_text() + "different instructions")
+        link = self.home / ".codex/skills/demo"
+        link.unlink()
+        link.symlink_to(other)
+        manifest = json.loads(self.manifest.read_text())
+        manifest["skills"]["demo"]["root"] = str(other)
+        self.manifest.write_text(json.dumps(manifest))
+        r = self.audit()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("[codex] demo: native binding", r.stdout)
 
     def test_child_failure_and_options_forwarded(self):
         r = self.audit("--adherence", "--router", str(self.home / "missing router"),
