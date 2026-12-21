@@ -1,74 +1,32 @@
 # setup-audit
 
-**Your agent setup breaks silently. This catches it.**
+Use Python 3 and either PyYAML or Ruby with Psych. Claude-only installations work
+without Codex. The optional Codex checks use a pipeline manifest and
+session ledgers when present. A missing global CLAUDE.md prompts a warning
+in the static check. The graph and adherence passes require a readable
+router and accept `--router PATH` for custom locations.
 
-A skill with a typo in its frontmatter doesn't error — it just never loads. A hook
-pointing at a script you renamed doesn't warn — it no-ops. An MCP server whose entry
-file you deleted doesn't complain until the moment you reach for it.
+The static check reads Claude skills (including nested synced skills), agents,
+hook commands, MCP paths, and the router import closure. It checks every
+skill binding, native skill target and file digest in `~/.codex/pipeline/sources.json` when available. Hook commands
+are tokenized with shell quoting preserved. Inline commands may need manual
+review. This checks files and configuration only. It cannot prove a hook ran
+or an external service accepted a request.
 
-None of these show up as failures. They show up as your agent quietly not doing the
-thing you built it to do, weeks later, with no obvious cause.
-
-`setup-audit` is a static, dependency-free health check for `~/.claude` that finds
-these before they cost you a debugging session.
-
----
-
-## The problem
-
-Every other part of your stack has a health check. Your agent environment — the layer
-that decides which skills load, which hooks fire, which servers connect — has none.
-It fails open. A malformed skill is indistinguishable from a skill you forgot you
-wrote.
-
-The failure mode is always the same: **you assume a capability is active, and it
-isn't.** You ask for the thing, get generic behaviour instead, and never think to
-check whether the skill loaded at all.
-
-## Run it
-
-```bash
-python3 audit.py
-```
-
-A healthy setup:
-
-```
-==============================================================
-  Claude setup audit - readiness 100%  (41/41 OK)
-==============================================================
-  skills:29  agents:11  hooks:0  mcps:0  plugins:2
-```
-
-A broken one:
-
-```
-==============================================================
-  Claude setup audit - readiness 29%  (2/7 OK)
-==============================================================
-  skills:2  agents:1  hooks:1  mcps:1  plugins:0
-
-FAIL (broken - fix):
-  x [skill] broken-skill: no YAML frontmatter (won't load)
-  x [mcp] local-thing: entry file missing -> ['~/.claude/mcp/gone.js']
-
-WARN (check):
-  ! [skill] no-skillmd: directory has no SKILL.md
-  ! [hooks] no resolvable script file (inline?): ~/.claude/hooks/moved-script.sh
-  ! [core] missing ~/.claude/CLAUDE.md
-```
-
-Exit code is `1` if anything FAILs, so it drops straight into CI or a pre-commit hook.
+Run `python3 audit.py` for a read-only check. Add `--graph` for the declared
+routing graph, `--adherence` for observed events or `--full` for both.
+Static failures or a failed child pass return nonzero. Only a deliberate
+Claude baseline update may use `--snapshot`. Keep Codex audits read-only.
 
 ## What it checks
 
 | Area | Check | Why it matters |
 |---|---|---|
-| **Skills** | `SKILL.md` frontmatter parses, has `name:` + `description:`, `name` matches the directory | Malformed frontmatter means the skill never loads — invisibly |
+| **Skills** | `SKILL.md` frontmatter parses, has `name:` + `description:`, `name` matches the directory | Malformed headers can break discovery on stricter hosts |
 | **Agents** | every `~/.claude/agents/*.md` has valid frontmatter | Same silent-load failure |
 | **Hooks** | every `command` in `settings.json` resolves to a file that exists and (for `.sh`) is executable | A hook pointing at a moved script fails silently |
 | **MCP servers** | every user-scope server in `~/.claude.json` has its entry file on disk | Deleted entry file = server that never handshakes |
-| **Plugins + core** | inventories plugins, confirms `~/.claude/CLAUDE.md` exists | Catches a missing global instruction file |
+| **Plugins + core** | inventories plugins, resolves `~/.claude/CLAUDE.md` and native `@file` imports; reports combined footprint | Catches missing imports, cycles, excessive depth and a missing global instruction file |
 | **Drift** | current inventory vs a saved snapshot, listing ADDED / REMOVED | Catches the deletion you didn't mean to make |
 
 ## Drift detection
@@ -94,7 +52,7 @@ Re-snapshot after intentional changes; between snapshots, the drift lines are yo
 
 ## FAIL vs WARN
 
-- **FAIL** — it will not work as intended. The skill won't load, the hook script is
+- **FAIL** — it will not work as intended. The YAML is invalid, the hook script is
   gone, the MCP entry is missing. Fix before relying on it.
 - **WARN** — worth a look. Name/directory mismatch, non-executable hook, an inline
   hook command with no script file to verify, a missing optional core file.
@@ -125,9 +83,6 @@ git clone https://github.com/shaheershoaib/setup-audit ~/.claude/skills/setup-au
 `~/.claude/skills/setup-audit/snapshot.json`, so installing at that path keeps drift
 detection working across runs.
 
-Or just run `audit.py` standalone from anywhere — it has no dependencies beyond the
-Python 3 standard library and reads only `~/.claude` and `~/.claude.json`.
-
 ## When to run it
 
 - After editing skills, agents, hooks, or MCPs — did anything silently break?
@@ -139,50 +94,50 @@ Python 3 standard library and reads only `~/.claude` and `~/.claude.json`.
 Apache 2.0 — use it freely, including commercially. Keep the `NOTICE` file if you
 redistribute it (§4(d)).
 
-## Does the routing actually fire? (`--adherence`)
+## Ordered observations
 
-The check above answers "does every file parse and every path resolve". It cannot see a
-skill that parses perfectly and has never once been invoked, so a setup can report
-**readiness 100%** while most of its routing table is dead. That happened: a real setup
-graded 76/76 OK while 20 of the 30 skills its router named had never fired across 891
-sessions, and its downstream chain rate was 6%.
+The adherence pass reads structured calls and their matching results from
+`~/.claude/projects` and `~/.codex/pipeline/state/sessions` separately.
+It excludes marked sidechains, subagent directories and Codex workers
+identified by native session metadata. Unmarked worker ledgers may remain.
+Use `--entry my-loop,my-board` to add entry skills and `--cli-driven my-cli`
+for additional executable names. An observed command counts only when it
+appears as a simple invocation. Compound commands, textual mentions and
+unrecorded work are outside scope.
 
-```bash
-python3 audit.py --adherence
-```
-
-It reads the session transcripts under `~/.claude/projects` and reports:
-
-- **entry** - share of sessions that invoked any skill at all
-- **chain** - of the sessions that entered an entry-point skill, the share that went on
-  to a downstream one
-- **dead routes** - skills your router names that have never been invoked
-
-Your own entry points are passed in rather than baked in:
-
-```bash
-python3 audit.py --adherence --entry my-loop,my-board-adapter --cli-driven my-cli-skill
-```
-
-Two things it does deliberately. It **excludes subagent sidechains** from the
-denominator, because a subagent dispatched to do one task is supposed to skip the
-routing layer - counting them understated entry by 5x in testing. And it counts only
-explicit `Skill` tool calls, so the rates are a **floor**: a tool driven from the
-command line does not appear. That limit is real and bit once, so it is printed with
-every run.
+Relevant sessions contain a recognized skill, CLI or stage call. The first
+rate measures successful skill use in that set. The ordered rate measures
+successful entry sessions with a later successful downstream skill call.
+Failures, missing results and acknowledged stage skips are shown separately.
+The historical warning thresholds of 50% and 25% return nonzero for a host
+with relevant observations below the corresponding threshold. Empty cohorts
+are shown as counts and do not trigger these thresholds. Treat these as
+routing diagnostics. An activation cannot establish workflow compliance.
 
 ## Can a cold reader derive the pipeline? (`--graph`)
 
-If your CLAUDE.md is the router that connects decoupled skills, then an agent with no
-prior knowledge should be able to reconstruct the whole pipeline from that one file. This
-pass tests exactly that: it reads the router and nothing else, emits every node and edge
-it can derive, and quotes the line each one came from.
+This static pass derives the declared always-loaded control graph from CLAUDE.md
+and its native imports: routes, ordered phases and hook bindings in the supported
+notation. It excludes conditionally consulted references such as the tool catalog
+and does not test model behavior or establish behavioral equivalence. The adherence
+pass uses the same import closure when inventorying routes; its transcript counts
+show recorded invocations, not complete workflow compliance.
 
 ```bash
 python3 audit.py --graph           # human summary
 python3 graph.py                   # full JSON: nodes, edges, gates, aliases, unresolved
 python3 graph.py --router path/to/CLAUDE.md
 ```
+
+The static, graph and adherence passes share `instructions.py`: paths resolve relative
+to the importing file (or home/absolute), up to four import levels. Code examples are
+ignored, including multiline code spans; ordinary reference links do not add
+always-loaded content. Repeated section headings across imported files are combined. A broken import
+fails the check instead of quietly reporting an empty router. Graph JSON includes
+`instruction_files` and `scope` to identify the audited files and limits; spine tables
+with or without a Core column are accepted.
+Run `python3 -m unittest discover -s tests -v` from this checkout to exercise
+router imports, configuration failures and ordered sessions in temporary homes.
 
 Three things it catches that the static pass cannot:
 
@@ -198,7 +153,7 @@ Three things it catches that the static pass cannot:
 The router contract it reads is documented at the top of `graph.py`: a small set of
 section headings, backticks for skill names, `.py` for hooks. Anything else is prose.
 
-## A pipeline diagram that is proven, not drawn (`render.py`)
+## A diagram checked against the extracted graph (`render.py`)
 
 `graph.py` derives the graph. `render.py` draws it as a swim-lane pipeline - phases as
 lanes, nodes coloured by role, the gate layer as a capsule, unrouted nodes on a detached
@@ -210,7 +165,8 @@ python3 render.py graph.json --html > pipeline.html
 python3 render.py graph.json --prove      # exit 1 on any failure
 ```
 
-`--prove` checks five things a hand-drawn diagram cannot promise: every router node is
+`--prove` checks consistency with the extracted graph, not runtime behavior or
+conditional reference coverage. Its five checks are: every router node is
 drawn with its exact name; nothing skill-shaped is drawn that the router lacks; the
 capsule's gate count equals the router's; every spine phase has a lane; a hook that runs
 at a phase is drawn as a hook. On the setup this was built against, the hand-drawn
@@ -220,4 +176,3 @@ afternoon. Re-run both scripts after any router change and the diagram follows.
 Two extractor fixes landed with this: run-record stage names in backticks (`pr-landed`)
 are no longer read as skills, and a bullet that wraps onto an indented continuation line
 is parsed as one bullet - the codemod entry route had been invisible for that reason.
-
