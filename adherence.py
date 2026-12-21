@@ -1,38 +1,18 @@
 #!/usr/bin/env python3
-"""Adherence pass: does the routing actually FIRE, or does it only parse?
-
-WHY THIS EXISTS. On 2026-09-03 the static audit reported readiness 100% (76/76 OK) while,
-in the same environment: 20 of 30 routed skills had never been invoked once across 891
-sessions, downstream chaining ran at 6%, and the verification rule had no hook behind it.
-The static audit was not wrong - it answers "does every file parse and every path resolve".
-Nothing answered "does the routing fire", so a harness could rot to a third of its design
-and still grade perfect. A config check that cannot see a dead route is measuring the
-filesystem, not the harness.
-
-WHAT IT MEASURES, from the transcripts themselves rather than from intent:
-  entry   - share of sessions that invoked ANY skill (routing reached at all)
-  chain   - of sessions that entered an entry skill, the share that reached a
-            downstream one (the number that collapsed: 78% entry, 6% chain)
-  dead    - routes named in CLAUDE.md that have never been invoked
-
-STATED LIMIT, because the number is only useful if its blind spot is known: this counts
-explicit `Skill` tool calls. A reference read straight off disk, or a tool driven from the
-command line, does not appear. That limit bit once already - counted as skill calls,
-receipts looked unused at 9; counted as CLI calls it was 1,750 - so the CLI column exists
-and the rates are a FLOOR, never a ceiling.
-"""
+"""Measure observed ordered skill calls and command outcomes in host ledgers."""
 import argparse
 import json
 import os
+import shlex
+from pathlib import Path
 import re
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
+from instructions import InstructionError, load_instructions
 
-HOME = os.path.expanduser("~")
-PROJECTS = os.path.join(HOME, ".claude", "projects")
-CLAUDE_MD = os.path.join(HOME, ".claude", "CLAUDE.md")
+HOME = Path.home()
+CLAUDE_MD = str(HOME / ".claude" / "CLAUDE.md")
 
-SKILL_CALL = re.compile(r'"name":"Skill","input":\{"skill":"([^"]+)"')
 # Backtick-quoted skill names in the routing table are how CLAUDE.md names a route.
 ROUTE_IN_MD = re.compile(r"`([a-z][a-z0-9-]{3,}(?::[a-z0-9-]+)?)`")
 
@@ -42,40 +22,15 @@ ROUTE_IN_MD = re.compile(r"`([a-z][a-z0-9-]{3,}(?::[a-z0-9-]+)?)`")
 # its loop skills) are PASSED IN with --entry rather than baked in here, the same way
 # the risk taxonomy is passed to a planner. A tool that hardcodes one setup's skill
 # names is not a tool, it is that setup.
-DEFAULT_ENTRY = {"ship", "proto-port", "data-migration", "fanout", "brainstorming",
+DEFAULT_ENTRY = {"proto-port", "data-migration", "fanout", "receipts:gates", "brainstorming",
                  "superpowers:brainstorming"}
+# Historical calls remain visible as usage, but a retired wrapper is neither a
+# current entry point nor evidence that a current entry reached a downstream skill.
+RETIRED_ENTRY = {"ship"}
 
 # Skills driven by a CLI or a slash command rather than the Skill tool: a zero
 # Skill-call count says nothing about them, so counting them as dead is a false alarm.
 DEFAULT_CLI_DRIVEN = {"code-review"}
-
-# The write-time references are HOOK-nudged and satisfied by a recorded runlog stage, not
-# by a Skill call. Counting them as dead routes would report the gates as broken at exactly
-# the moment they are working.
-VIA_RUNLOG = {"secure-coding", "reliable-coding", "expand-contract", "money-paths",
-              "receipts-out", "data-migration"}
-
-
-def runlog_stages():
-    """Stage names ever recorded, across every run record."""
-    seen = Counter()
-    runs = os.path.join(HOME, ".claude", "runs")
-    try:
-        names = os.listdir(runs)
-    except OSError:
-        return seen
-    for n in names:
-        if not n.endswith(".json"):
-            continue
-        try:
-            with open(os.path.join(runs, n), encoding="utf-8") as f:
-                rec = json.load(f)
-        except (OSError, ValueError):
-            continue
-        for st in rec.get("stages", []):
-            seen[st.get("stage", "")] += 1
-    return seen
-
 
 def installed_skills():
     """The ground truth for "is this a skill". Backtick-matching CLAUDE.md alone also
@@ -94,56 +49,146 @@ def installed_skills():
     return names
 
 
-def transcripts():
-    """Real SESSIONS only. 761 of 885 transcripts in this tree are subagent sidechains
-    (`<session>/subagents/agent-*.jsonl`), and a subagent dispatched to execute one
-    specific task is SUPPOSED to skip the routing layer - `using-superpowers` says so in
-    its first line. Counting them as sessions that failed to route understates entry by
-    5x (15% instead of 78%): a denominator bug, and the same class of mistake this whole
-    pass exists to catch."""
-    for root, _dirs, files in os.walk(PROJECTS):
-        if os.path.basename(root) == "subagents":
-            continue
-        for f in files:
-            if not f.endswith(".jsonl"):
-                continue
-            path = os.path.join(root, f)
-            try:
-                with open(path, encoding="utf-8", errors="ignore") as fh:
-                    if '"isSidechain":true' in fh.read(4000):
-                        continue
-            except OSError:
-                continue
-            yield path
-
-
-def scan():
-    sessions, calls, cli = [], Counter(), Counter()
-    for path in transcripts():
+def child_ids():
+    """Use rollout session metadata solely to exclude Codex worker ledgers."""
+    ids = set()
+    for path in (HOME / ".codex" / "sessions").rglob("*.jsonl"):
         try:
-            with open(path, encoding="utf-8", errors="ignore") as fh:
-                blob = fh.read()
-        except OSError:
+            with path.open("rb") as fh:
+                header = json.loads(fh.readline())
+            data = header.get("payload", {})
+            if header.get("type") == "session_meta" and "subagent" in (data.get("source") or {}):
+                ids.add(data.get("id"))
+        except (OSError, ValueError, AttributeError, TypeError):
             continue
-        found = set(SKILL_CALL.findall(blob))
-        calls.update(SKILL_CALL.findall(blob))
-        for tool in ("receipts observe", "receipts check", "fanout.py"):
-            if tool in blob:
-                cli[tool] += blob.count(tool)
-        sessions.append(found)
-    return sessions, calls, cli
+    return ids
 
 
-def routed_skills():
+def classify(block, cli_driven):
+    args = block.get("input") or {}
+    if not isinstance(args, dict):
+        return None
+    if block.get("name") == "Skill":
+        alias = args.get("host_alias") or args.get("skill")
+        if isinstance(alias, str) and re.fullmatch(r"[\w:-]+", alias):
+            return "skill", "receipts:gates" if alias == "gates" else alias, False
+    if block.get("name") != "Bash" or not isinstance(args.get("command"), str):
+        return None
+    command = args["command"]
+    if any(token in command for token in (";", "|", "&", "\n", "$(", chr(96))):
+        return None  # no reliable attribution for compound commands
     try:
-        with open(CLAUDE_MD, encoding="utf-8") as f:
-            md = f.read()
-    except OSError:
-        return []
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    while words and (words[0] == "env" or re.match(r"^\w+=", words[0])):
+        words.pop(0)
+    if words and re.fullmatch(r"python[\d.]*", Path(words[0]).name):
+        words.pop(0)
+        while words and words[0] in ("-B", "-u"):
+            words.pop(0)
+    if words and Path(words[0]).name == "runtime.py":
+        words.pop(0)
+    if not words:
+        return None
+    tool = Path(words[0]).name
+    if tool == "receipts" and len(words) > 1 and words[1] in ("observe", "check"):
+        return "cli", "receipts " + words[1], False
+    if tool == "fanout.py" or tool in cli_driven:
+        return "cli", tool, False
+    if tool in ("runlog.py", "runlog") and "stage" in words:
+        n = words.index("stage") + 1
+        if n < len(words) and re.fullmatch(r"[\w:-]+", words[n]):
+            return "stage", words[n], any(w.split("=")[0] == "--skipped" for w in words)
+    return None
+
+
+def observe(path, cli_driven):
+    """Match tool results by ID. A later restored result replaces an unknown one."""
+    requests, results = {}, {}
+    with path.open(encoding="utf-8", errors="replace") as fh:
+        for pos, line in enumerate(fh):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("isSidechain") or event.get("agentId"):
+                continue
+            message = event.get("message")
+            blocks = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(blocks, list):
+                continue
+            for block in blocks:
+                if not isinstance(block, dict):
+                    continue
+                if event.get("type") == "assistant" and block.get("type") == "tool_use":
+                    key = block.get("id")
+                    call = classify(block, cli_driven)
+                    if call and isinstance(key, str) and key:
+                        requests.setdefault(key, (pos, call))
+                if event.get("type") == "user" and block.get("type") == "tool_result":
+                    key = block.get("tool_use_id")
+                    if not isinstance(key, str) or key not in requests:
+                        continue
+                    meta = block.get("codex_status") or {}
+                    if not isinstance(meta, dict) or meta.get("completion_unknown"):
+                        continue
+                    failed = block.get("is_error") or meta.get("exit_code", 0) != 0
+                    results[key] = (pos, "failed" if failed else "ok")
+    for key, (start, (kind, name, skipped)) in requests.items():
+        stop, status = results.get(key, (start, "missing"))
+        if skipped and status == "ok":
+            status = "skipped"
+        yield start, stop, kind, name, status
+
+
+def report(host, root, entry, cli_driven, routes, exclude):
+    total = relevant = used = entered = ordered = unreadable = 0
+    counts = defaultdict(Counter)
+    for path in root.rglob("*.jsonl"):
+        if path.stem in exclude or "subagents" in path.parts or path.name.startswith("agent-"):
+            continue
+        total += 1
+        try:
+            calls = list(observe(path, cli_driven))
+        except OSError:
+            unreadable += 1
+            continue
+        if not calls:
+            continue
+        relevant += 1
+        for _, _, kind, name, status in calls:
+            counts[kind, name][status] += 1
+        skills = [(start, stop, name) for start, stop, kind, name, status in calls
+                  if kind == "skill" and status == "ok"]
+        used += bool(skills)
+        starts = [stop for _, stop, name in skills if name in entry]
+        if starts:
+            entered += 1
+            ordered += any(start > min(starts) and name not in entry | RETIRED_ENTRY
+                           for start, _, name in skills)
+    print(f"{host}: sessions={total} relevant={relevant} unreadable={unreadable}")
+    print(f"  successful skill {used}/{relevant}, ordered {ordered}/{entered}")
+    for (kind, name), c in sorted(counts.items()):
+        print(f"  {kind} {name} ok={c['ok']} failed={c['failed']} missing={c['missing']} skipped={c['skipped']}")
+    unseen = sorted(r for r in routes if not counts["skill", r]["ok"])
+    if unseen and relevant:
+        print("  no successful invocation observed: " + ", ".join(unseen))
+    return bool(unreadable or (relevant and used * 2 < relevant)
+                or (entered and ordered * 4 < entered))
+
+
+def routed_skills(router, cli_driven):
+    try:
+        md = load_instructions(router).text
+    except InstructionError as exc:
+        raise SystemExit(f"invalid router instructions: {exc}") from exc
     installed = installed_skills()
     names = {n for n in ROUTE_IN_MD.findall(md)
              if "." not in n
-             and n not in NOT_ROUTED_VIA_SKILL_TOOL
+             and n not in cli_driven
              and (n in installed or n.split(":")[-1] in installed)}
     return sorted(names)
 
@@ -163,64 +208,14 @@ def parse_args(argv):
 
 def main(argv=None):
     args = parse_args(argv if argv is not None else sys.argv[1:])
-    global ENTRY, NOT_ROUTED_VIA_SKILL_TOOL, CLAUDE_MD
-    ENTRY = DEFAULT_ENTRY | {s.strip() for s in args.entry.split(",") if s.strip()}
-    NOT_ROUTED_VIA_SKILL_TOOL = DEFAULT_CLI_DRIVEN | {s.strip() for s in args.cli_driven.split(",") if s.strip()}
-    CLAUDE_MD = os.path.expanduser(args.router)
-
-    sessions, calls, cli = scan()
-    total = len(sessions)
-    if not total:
-        print("  adherence: no transcripts found")
-        return
-
-    with_skill = sum(1 for s in sessions if s)
-    entered = [s for s in sessions if s & ENTRY]
-    chained = [s for s in entered if s - ENTRY]
-
-    entry_rate = 100.0 * with_skill / total
-    chain_rate = 100.0 * len(chained) / len(entered) if entered else 0.0
-
-    print("=" * 62)
-    print("  Adherence - does the routing FIRE (transcripts, not intent)")
-    print("=" * 62)
-    print("  sessions scanned      %d" % total)
-    print("  entry  %5.1f%%   (%d of %d sessions invoked any skill)"
-          % (entry_rate, with_skill, total))
-    print("  chain  %5.1f%%   (%d of %d entered sessions reached a downstream skill)"
-          % (chain_rate, len(chained), len(entered)))
-    if cli:
-        print("  CLI    " + "  ".join("%s x%d" % (k, v) for k, v in cli.most_common()))
-
-    routes = routed_skills()
-    stages = runlog_stages()
-
-    def fired(r):
-        if calls.get(r, 0):
-            return True
-        return r in VIA_RUNLOG and stages.get(r, 0) > 0
-
-    dead = [r for r in routes if not fired(r)]
-    via_gate = [r for r in routes if not calls.get(r, 0) and r in VIA_RUNLOG
-                and stages.get(r, 0) > 0]
-    if routes:
-        print("\n  routes named in CLAUDE.md: %d   never invoked: %d"
-              % (len(routes), len(dead)))
-        for r in dead:
-            print("    x %s" % r)
-        if not dead:
-            print("    every named route has fired at least once")
-    if via_gate:
-        print("\n  satisfied via the write-time gates rather than a Skill call:")
-        for r in via_gate:
-            print("    ok %-30s %d acknowledgement(s)" % (r, stages.get(r, 0)))
-
-    print("\n  most-invoked:")
-    for name, n in calls.most_common(8):
-        print("    %-34s %d" % (name, n))
-    print("\n  Limit: counts explicit Skill tool calls only, so these rates are a FLOOR.")
-    print()
-    return 1 if (entry_rate < 50 or chain_rate < 25) else 0
+    entry = DEFAULT_ENTRY | {s.strip() for s in args.entry.split(",") if s.strip()}
+    cli = DEFAULT_CLI_DRIVEN | {s.strip() for s in args.cli_driven.split(",") if s.strip()}
+    routes = routed_skills(args.router, cli)
+    claude = report("Claude", HOME / ".claude/projects", entry, cli, routes, set())
+    ledgers = HOME / ".codex/pipeline/state/sessions"
+    codex = ledgers.is_dir() and report("Codex", ledgers, entry, cli, routes, child_ids())
+    print("Observed calls alone cannot establish workflow compliance. Missing evidence may reflect incomplete logs.")
+    return int(claude or codex)
 
 
 if __name__ == "__main__":

@@ -1,81 +1,49 @@
 ---
 name: setup-audit
 description: >-
-  Grade the Claude agent setup (~/.claude) and catch SILENT breakage - a skill
-  whose frontmatter won't parse so it never loads, a hook pointing at a
-  moved/renamed script so it no-ops, an MCP whose entry file is gone, a skill
-  dir with no SKILL.md, or an accidental deletion (drift vs a saved snapshot).
-  Use when asked to "audit my setup", "is my Claude config healthy", "grade my
-  agent setup", after editing skills/agents/hooks/MCPs, or before sharing the
-  environment bundle with someone.
+  Inspect Claude and Codex pipeline setup, skill frontmatter, bindings,
+  pinned files, hooks and observed routing when auditing or maintaining
+  the agent environment.
 ---
 
 # setup-audit
 
-A health check for the agent environment itself - the meta layer most setups
-never verify until something silently stops working. (The "grade your setup"
-idea, kept to a static dependency-free
-check.)
+Use Python 3 and either PyYAML or Ruby with Psych. Claude-only installations work
+without Codex. The optional Codex checks use a pipeline manifest and
+session ledgers when present. A missing global CLAUDE.md prompts a warning
+in the static check. The graph and adherence passes require a readable
+router and accept `--router PATH` for custom locations.
 
-## What it checks
-- **Skills** - every `~/.claude/skills/*/SKILL.md` parses as frontmatter and has
-  `name:` + `description:`; `name` matches the directory; flags skill dirs with
-  no SKILL.md. (A malformed frontmatter means the skill never loads - the
-  failure is invisible until you reach for it.)
-- **Agents** - every `~/.claude/agents/*.md` has valid frontmatter.
-- **Hooks** - every `command` in `~/.claude/settings.json` resolves to a script
-  that EXISTS and (for `.sh`) is executable. A hook pointing at a moved file
-  fails silently.
-- **MCP servers** - every user-scope server in `~/.claude.json` has its entry
-  file present on disk (static check; see live-status step below).
-- **Plugins + core** - inventories plugins; confirms `~/.claude/CLAUDE.md`.
-- **Drift** - compares the current inventory against a saved snapshot and lists
-  anything ADDED or REMOVED (catches accidental deletions).
+The static check reads Claude skills (including nested synced skills), agents,
+hook commands, MCP paths, and the router import closure. It checks every
+skill binding, native skill target and file digest in `~/.codex/pipeline/sources.json` when available. Hook commands
+are tokenized with shell quoting preserved. Inline commands may need manual
+review. This checks files and configuration only. It cannot prove a hook ran
+or an external service accepted a request.
 
-## Run it
+Run `python3 audit.py` for a read-only check. Add `--graph` for the declared
+routing graph, `--adherence` for observed events or `--full` for both.
+Static failures or a failed child pass return nonzero. Only a deliberate
+Claude baseline update may use `--snapshot`. Keep Codex audits read-only.
 
 ```bash
-python3 ~/.claude/skills/setup-audit/audit.py
+python3 ~/.claude/skills/setup-audit/audit.py --full
 ```
 
-Output is a readiness score, then `FAIL` (broken - fix) and `WARN` (check)
-findings, then drift vs snapshot. Exit code is 1 if any FAIL.
+The adherence pass reads structured calls and their matching results from
+`~/.claude/projects` and `~/.codex/pipeline/state/sessions` separately.
+It excludes marked sidechains, subagent directories and Codex workers
+identified by native session metadata. Unmarked worker ledgers may remain.
+Use `--entry my-loop,my-board` to add entry skills and `--cli-driven my-cli`
+for additional executable names. An observed command counts only when it
+appears as a simple invocation. Compound commands, textual mentions and
+unrecorded work are outside scope.
 
-**Live MCP status** (the static check only proves the entry file exists, not
-that the server handshakes): run
-
-```bash
-claude mcp list
-```
-
-and confirm each server reads `✔ Connected`. A server that fails here but passes
-the static check usually has a runtime error - run `node <entry>` or check
-`claude mcp get <name>`.
-
-**Baseline a known-good setup** so future runs can detect drift:
-
-```bash
-python3 ~/.claude/skills/setup-audit/audit.py --snapshot
-```
-
-Re-snapshot deliberately after intentional changes; between snapshots, drift
-lines are the diff.
-
-## Interpreting
-
-- **FAIL** = it will not work as intended (skill won't load, hook script gone,
-  MCP entry missing). Fix before relying on it.
-- **WARN** = worth a look (name/dir mismatch, non-executable hook, inline hook
-  command with no script file to verify, missing optional core file).
-- **Drift** = an item appeared or disappeared since the snapshot. Expected after
-  you add/remove things; suspicious otherwise (e.g. a skill you didn't mean to
-  delete).
-
-## When to use
-- After editing skills/agents/hooks/MCPs (did anything silently break?).
-- Before packaging/sharing the environment with a teammate (ship a clean setup).
-- Periodically, as a config-health pass.
-
-## Related
-- The user-scope MCP servers in `~/.claude.json` are what the MCP check audits.
-- `fewer-permission-prompts` - the other "tune your setup" skill.
+Relevant sessions contain a recognized skill, CLI or stage call. The first
+rate measures successful skill use in that set. The ordered rate measures
+successful entry sessions with a later successful downstream skill call.
+Failures, missing results and acknowledged stage skips are shown separately.
+The historical warning thresholds of 50% and 25% return nonzero for a host
+with relevant observations below the corresponding threshold. Empty cohorts
+are shown as counts and do not trigger these thresholds. Treat these as
+routing diagnostics. An activation cannot establish workflow compliance.

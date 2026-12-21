@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""setup-audit: grade the ~/.claude agent setup. Static, dependency-free.
+"""setup-audit: validate Claude files and Codex bindings with PyYAML or Ruby Psych.
 
 Catches the SILENT breakages: a skill whose frontmatter won't parse (so it never
 loads), a hook pointing at a moved/renamed script (so it no-ops), an MCP whose
@@ -11,8 +11,9 @@ Usage:
   python3 audit.py --snapshot   # save the current inventory as the baseline
 Exit code 1 if any FAIL.
 """
-import os, re, json, sys, glob, stat
+import argparse, glob, hashlib, json, os, re, shlex, subprocess, sys
 from pathlib import Path
+from instructions import InstructionError, load_instructions
 
 HOME = Path.home()
 CLAUDE = HOME / ".claude"
@@ -25,54 +26,120 @@ def add(sev, area, msg):
     findings.append((sev, area, msg))
 
 
-def parse_frontmatter(text):
-    """Return a dict of top-level keys in the YAML frontmatter, or None if absent."""
-    m = re.match(r"^---\s*\n(.*?)\n---\s*\n", text, re.S)
-    if not m:
-        return None
-    keys = {}
-    for line in m.group(1).splitlines():
-        km = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", line)
-        if km:
-            keys[km.group(1)] = km.group(2)
-    return keys
+def yaml_headers(documents):
+    """Use a safe parser. Batch the Ruby fallback to avoid per-skill starts."""
+    try:
+        import yaml
+    except ImportError:
+        script = """
+          puts JSON.generate(JSON.parse(STDIN.read).map do |doc|
+            begin
+              YAML.safe_load(doc)
+            rescue Psych::Exception
+              nil
+            end
+          end)
+        """
+        try:
+            output = subprocess.run(["ruby", "-ryaml", "-rjson", "-e", script],
+                                    input=json.dumps(documents), text=True,
+                                    capture_output=True, check=True)
+            return json.loads(output.stdout)
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            raise SystemExit("YAML parser unavailable. Install PyYAML or Ruby with Psych.")
+    result = []
+    for doc in documents:
+        try:
+            result.append(yaml.safe_load(doc))
+        except yaml.YAMLError:
+            result.append(None)
+    return result
 
 
-inv = {"skills": [], "agents": [], "hooks": [], "mcps": [], "plugins": []}
+ap = argparse.ArgumentParser(description=__doc__)
+for switch in ("graph", "adherence", "full", "snapshot"):
+    ap.add_argument("--" + switch, action="store_true")
+ap.add_argument("--router")
+ap.add_argument("--entry", default="")
+ap.add_argument("--cli-driven", default="")
+args = ap.parse_args()
+inv = {"skills": [], "agents": [], "hooks": [], "mcps": [], "plugins": [], "codex": []}
+headers = {}
 
-# ---- Skills ----------------------------------------------------------------
-for sf in sorted(glob.glob(str(CLAUDE / "skills" / "*" / "SKILL.md"))):
-    d = Path(sf).parent.name
-    inv["skills"].append(d)
-    fm = parse_frontmatter(Path(sf).read_text(errors="replace"))
-    if fm is None:
-        add("FAIL", "skill", f"{d}: no YAML frontmatter (won't load)")
+
+def queue(path, area, label):
+    try:
+        body = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        add("FAIL", area, f"unreadable file {path}")
+        return
+    match = re.match(r"^---[ \t]*\n(.*?)\n---[ \t]*(?:\n|$)", body, re.S)
+    if not match:
+        add("FAIL", area, f"{label}: missing YAML frontmatter")
+        return
+    headers[(area, label, path)] = match.group(1)
+
+
+for folder in sorted((CLAUDE / "skills").glob("*")):
+    if folder.name.startswith("."):
         continue
-    if "name" not in fm:
-        add("FAIL", "skill", f"{d}: frontmatter missing name:")
-    elif fm["name"].strip() and fm["name"].strip() != d:
-        add("WARN", "skill", f"{d}: name '{fm['name'].strip()}' != dir name")
-    if "description" not in fm:
-        add("FAIL", "skill", f"{d}: frontmatter missing description:")
-    else:
-        add("OK", "skill", d)
-for sd in sorted(glob.glob(str(CLAUDE / "skills" / "*"))):
-    if Path(sd).is_dir() and not (Path(sd) / "SKILL.md").exists():
-        add("WARN", "skill", f"{Path(sd).name}: directory has no SKILL.md")
+    if folder.is_symlink() and not folder.exists():
+        add("FAIL", "skill", f"broken link {folder}")
+    elif folder.is_dir():
+        skills = list(folder.rglob("SKILL.md")) if folder.name == "synced" else [folder / "SKILL.md"]
+        if not skills or not skills[0].exists():
+            add("WARN", "skill", f"{folder.name}: directory has no SKILL.md")
+        for path in skills:
+            if path.is_file() or path.is_symlink():
+                label = str(path.parent.relative_to(CLAUDE / "skills"))
+                inv["skills"].append(label)
+                queue(path, "skill", label)
 
-# ---- Agents ----------------------------------------------------------------
-for af in sorted(glob.glob(str(CLAUDE / "agents" / "*.md"))):
-    name = Path(af).stem
-    inv["agents"].append(name)
-    fm = parse_frontmatter(Path(af).read_text(errors="replace"))
-    if fm is None:
-        add("FAIL", "agent", f"{name}: no frontmatter")
+for path in sorted((CLAUDE / "agents").glob("*.md")):
+    inv["agents"].append(path.stem)
+    queue(path, "agent", path.stem)
+
+codex = HOME / ".codex"
+manifest = codex / "pipeline" / "sources.json"
+if manifest.exists() or manifest.is_symlink():
+    try:
+        bindings = json.loads(manifest.read_text())
+        entries = bindings["skills"]
+        if not isinstance(entries, dict) or not entries:
+            raise ValueError("empty skill manifest")
+        pins = dict(bindings.get("files", {}))
+        for alias, info in entries.items():
+            inv["codex"].append(alias)
+            source = Path(info["path"]).expanduser()
+            target = codex / "skills" / info["link_name"] / "SKILL.md"
+            expected = (Path(info.get("root", source.parent)).expanduser() / "SKILL.md").resolve()
+            if target.resolve() != expected or source.resolve() != expected:
+                add("FAIL", "codex", f"{alias}: native binding points elsewhere")
+            if str(source) in pins and pins[str(source)] != info["sha256"]:
+                add("FAIL", "codex", f"{alias}: conflicting pins")
+            pins[str(source)] = info["sha256"]
+            queue(target, "codex", alias)
+        for raw, digest in pins.items():
+            path = Path(raw).expanduser()
+            try:
+                if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                    add("FAIL", "codex", f"missing or changed pin {path}")
+            except OSError:
+                add("FAIL", "codex", f"unreadable pin {path}")
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError, AttributeError):
+        add("FAIL", "codex", f"invalid binding manifest {manifest}")
+elif (codex / "pipeline").exists():
+    add("FAIL", "codex", "missing pipeline/sources.json")
+
+for (area, label, path), fm in zip(headers, yaml_headers(list(headers.values()))):
+    if not isinstance(fm, dict) or not all(isinstance(fm.get(k), str) and fm[k].strip()
+                                           for k in ("name", "description")):
+        add("FAIL", area, f"{label}: invalid YAML or missing name/description")
+    elif area == "skill" and fm["name"].strip() != path.parent.name:
+        add("WARN", area, f"{label}: name differs from directory")
     else:
-        miss = [k for k in ("name", "description") if k not in fm]
-        if miss:
-            add("FAIL", "agent", f"{name}: missing {','.join(miss)}")
-        else:
-            add("OK", "agent", name)
+        add("OK", area, label)
+
 
 # ---- Hooks (settings.json) -------------------------------------------------
 def find_commands(obj):
@@ -98,18 +165,38 @@ if settings.exists():
         sj = {}
     for cmd in find_commands(sj.get("hooks", {})):
         inv["hooks"].append(cmd[:60])
-        cand = None
-        for tok in cmd.replace('"', " ").replace("'", " ").split():   # a guard like [ ! -f 'X' ] || 'X' hook quotes X
-            t = os.path.expanduser(os.path.expandvars(tok))
-            if "/" in t and Path(t).is_file():
-                cand = t
-                break
-        if cand is None:
-            add("WARN", "hooks", f"no resolvable script file (inline?): {cmd[:48]}")
-        elif cand.endswith(".sh") and not (os.stat(cand).st_mode & stat.S_IXUSR):
-            add("WARN", "hooks", f"script not executable: {cand}")
+        try:
+            # Mark literal home prefixes as relative before shlex removes quotes.
+            cmd = re.sub(r"""(?<!\S)('(?=\$(?:HOME|\{HOME\})/)|['"](?=~/))""", r"\1./", cmd)
+            tokens = shlex.split(cmd)
+        except ValueError:
+            add("FAIL", "hooks", "malformed shell quoting")
+            continue
+        executable = Path(tokens[0]).name if tokens else ""
+        interpreter = re.fullmatch(r"python[\d.]*|node|bash|sh|zsh|ruby|perl", executable)
+        if interpreter:
+            while len(tokens) > 1 and re.fullmatch(r"-[IBu]+", tokens[1]) and executable.startswith("python"):
+                tokens.pop(1)
+            if len(tokens) < 2 or tokens[1].startswith("-"):
+                add("WARN", "hooks", "inline command or no resolvable script")
+                continue
+            tokens = tokens[:2]  # later arguments are not hook scripts
+        paths = []
+        for i, tok in enumerate(tokens):
+            if tok.startswith(("$HOME/", "${HOME}/")):
+                tok = str(HOME) + tok[tok.index("/"):]
+            if tok != "/dev/null" and (tok.startswith(("/", "./", "../", "~/")) or
+                                       (i == 1 and interpreter) or (i == 0 and "/" in tok)):
+                paths.append(Path(tok).expanduser())
+        missing = [str(p) for p in paths if not p.exists()]
+        if missing:
+            add("FAIL", "hooks", f"missing local file {missing}")
+        elif not paths:
+            add("WARN", "hooks", "inline command or no resolvable script")
+        elif paths[-1].suffix == ".sh" and not os.access(paths[-1], os.X_OK):
+            add("WARN", "hooks", f"script not executable: {paths[-1]}")
         else:
-            add("OK", "hooks", os.path.basename(cand))
+            add("OK", "hooks", paths[-1].name)
 else:
     add("WARN", "hooks", "no ~/.claude/settings.json")
 
@@ -145,13 +232,22 @@ else:
 for pd in sorted(glob.glob(str(CLAUDE / "plugins" / "*"))):
     if Path(pd).is_dir():
         inv["plugins"].append(Path(pd).name)
-add("OK", "core", "CLAUDE.md") if (CLAUDE / "CLAUDE.md").exists() else add(
-    "WARN", "core", "missing ~/.claude/CLAUDE.md"
-)
+router = CLAUDE / "CLAUDE.md"
+if not router.exists() and not router.is_symlink():
+    add("WARN", "core", "missing ~/.claude/CLAUDE.md")
+else:
+    try:
+        instructions = load_instructions(router)
+    except InstructionError as exc:
+        add("FAIL", "core", str(exc))
+    else:
+        add("OK", "core", f"CLAUDE.md + imports: {len(instructions.files)} files, "
+            f"{len(instructions.text.split())} words, "
+            f"{sum(len(body.splitlines()) for body in instructions.files.values())} lines")
 
 # ---- Snapshot / drift ------------------------------------------------------
 diff_lines = []
-if "--snapshot" in sys.argv:
+if args.snapshot and not any(f[0] == "FAIL" for f in findings):
     SNAP.parent.mkdir(parents=True, exist_ok=True)
     SNAP.write_text(json.dumps(inv, indent=2, sort_keys=True))
     print(f"Snapshot saved to {SNAP}")
@@ -176,10 +272,10 @@ passing = total - len(fails) - len(warns)
 score = round(100 * passing / total) if total else 100
 
 print("=" * 62)
-print(f"  Claude setup audit - readiness {score}%  ({passing}/{total} OK)")
+print(f"  Claude and Codex audit - static readiness {score}%  ({passing}/{total} OK)")
 print("=" * 62)
 print(
-    f"  skills:{len(inv['skills'])}  agents:{len(inv['agents'])}  "
+    f"  skills:{len(inv['skills'])}  codex:{len(inv['codex'])}  agents:{len(inv['agents'])}  "
     f"hooks:{len(inv['hooks'])}  mcps:{len(inv['mcps'])}  plugins:{len(inv['plugins'])}"
 )
 if fails:
@@ -197,22 +293,20 @@ elif SNAP.exists() and "--snapshot" not in sys.argv:
     print("\nNo drift vs snapshot.")
 print()
 
-# The pass above proves every file parses. It cannot see a route that parses perfectly
-# and has never once fired - which is how a setup can report 100% while most of its
-# routing table is dead. --adherence answers that other half.
-if "--graph" in sys.argv or "--full" in sys.argv:
-    import subprocess
-    sys.stdout.flush()
-    extra = [x for x in sys.argv if x.startswith("--router")]
-    subprocess.run([sys.executable, str(Path(__file__).parent / "graph.py"), "--human"] + extra)
-if "--adherence" in sys.argv or "--full" in sys.argv:
-    import subprocess
-    sys.stdout.flush()          # ours is buffered; the child writes straight to fd 1
-    extra = [a for i, a in enumerate(sys.argv)
-             if a.startswith(("--entry", "--cli-driven", "--router"))]
-    subprocess.run([sys.executable, str(Path(__file__).parent / "adherence.py")] + extra)
-elif "--snapshot" not in sys.argv:
-    print("  (readiness covers config integrity only. --adherence: does the routing fire?")
-    print("   --graph: can a cold reader derive the pipeline from the router alone?)\n")
+children = []
+if args.graph or args.full:
+    children.append(("graph.py", ["--human"] + ([args.router] if args.router else [])))
+if args.adherence or args.full:
+    options = ["--entry", args.entry, "--cli-driven", args.cli_driven]
+    if args.router:
+        options.extend(["--router", args.router])
+    children.append(("adherence.py", options))
 
-sys.exit(1 if fails else 0)
+status = 1 if fails else 0
+for child, options in children:
+    sys.stdout.flush()
+    proc = subprocess.run([sys.executable, str(Path(__file__).parent / child), *options])
+    if proc.returncode:
+        print(f"{child} exited {proc.returncode}", file=sys.stderr)
+        status = status or proc.returncode
+sys.exit(status)

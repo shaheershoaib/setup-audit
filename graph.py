@@ -1,18 +1,13 @@
 #!/usr/bin/env python3
-"""Derive the harness graph from CLAUDE.md ALONE.
+"""Derive the always-loaded control graph from CLAUDE.md and native imports.
 
-This is a TEST of the architecture, not a drawing tool. The claim under test is: "the
-router connects decoupled skills, and the router is CLAUDE.md." If that claim is true,
-an agent with no prior knowledge of this setup can read one file and reconstruct the
-whole pipeline. If it is false, this script cannot build the graph, and what it cannot
-resolve is a defect in the router rather than a limitation here.
+This static pass extracts declared routes, phases and hook bindings from the
+import closure. It does not read SKILL.md files or conditionally consulted
+references such as the tool catalog, and does not establish model behavior or
+behavioral equivalence. Every skill name comes from the loaded contract.
 
-So it reads ONLY ~/.claude/CLAUDE.md. It never opens a SKILL.md, never greps the skills
-directory, and never uses anything the author happens to know. Every node and edge it
-emits is quoted back with the line it came from, so a reader can check the derivation
-instead of trusting it.
-
-Anything the router leaves ambiguous is reported under UNRESOLVED, which is the finding.
+Anything the supported router notation leaves ambiguous is reported under
+UNRESOLVED. Other prose and conditional reference routing are outside this pass.
 
 THE ROUTER CONTRACT. A CLAUDE.md is graph-derivable when it uses these section headings
 (matched case-insensitively on the heading's first words). Any other prose is ignored:
@@ -34,6 +29,7 @@ import json
 import os
 import re
 import sys
+from instructions import InstructionError, load_instructions
 
 ROUTER = os.path.expanduser(next((a for a in sys.argv[1:] if not a.startswith("-")), "~/.claude/CLAUDE.md"))
 HUMAN = "--human" in sys.argv
@@ -55,7 +51,7 @@ def sections(text):
         m = re.match(r"^##+ (.+)$", line)
         if m:
             cur = m.group(1).strip()
-            out[cur] = []
+            out.setdefault(cur, [])
         elif cur:
             if (re.match(r"^  \S", line) and out[cur]
                     and re.match(r"^\s*-\s", out[cur][-1]) and not line.startswith("  -")):
@@ -70,7 +66,11 @@ def skills_in(line):
 
 
 def main():
-    text = open(ROUTER, encoding="utf-8").read()
+    try:
+        instructions = load_instructions(ROUTER)
+    except InstructionError as exc:
+        raise SystemExit(f"invalid router instructions: {exc}") from exc
+    text = instructions.text
     secs = sections(text)
     nodes, edges, gates, unresolved = {}, [], [], []
 
@@ -83,12 +83,15 @@ def main():
         if not title.lower().startswith("the spine"):
             continue
         for line in body:
-            m = re.match(r"\|\s*(\d+)\s*\|\s*\*\*(.+?)\*\*\s*\|(.*?)\|(.*?)\|", line)
-            if m:
-                phases.append({"n": int(m.group(1)), "phase": m.group(2),
-                               "runs": skills_in(m.group(3)),
-                               "runs_hooks": re.findall(r"`([\w.-]+\.py)`", m.group(3)),
-                               "gates": re.findall(r"`([\w.-]+\.py)`", m.group(4))})
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            # The original table also permits a leading Core grouping column.
+            offset = 0 if cells[0].isdigit() else 1
+            if len(cells) >= offset + 4 and cells[offset].isdigit():
+                number, phase, runs, gate = cells[offset:offset + 4]
+                phases.append({"n": int(number), "phase": phase.strip("*"),
+                               "runs": skills_in(runs),
+                               "runs_hooks": re.findall(r"`([\w.-]+\.py)`", runs),
+                               "gates": re.findall(r"`([\w.-]+\.py)`", gate)})
     phases.sort(key=lambda p: p["n"])
     for i, ph in enumerate(phases):
         for s_ in ph["runs"]:
@@ -180,7 +183,9 @@ def main():
     for a in aliases:
         unresolved.append("`%s` is also spelled with a namespace: one skill, two names" % a)
 
-    out = {"router": ROUTER, "nodes": nodes, "edges": edges, "gates": gates,
+    out = {"router": ROUTER, "scope": "always-loaded import closure; conditional references excluded",
+           "instruction_files": list(map(str, instructions.files)),
+           "nodes": nodes, "edges": edges, "gates": gates,
            "aliases": aliases, "unresolved": unresolved,
            "phases": [ph["phase"] for ph in phases]}
     if not HUMAN:
@@ -188,8 +193,9 @@ def main():
         return
     spine = [e for e in edges if e["src"] == "spine table"]
     print("=" * 62)
-    print("  Graph - what the router alone lets a cold reader derive")
+    print("  Graph - declared always-loaded control routes")
     print("=" * 62)
+    print("  Scope: import closure; conditional references and behavior excluded")
     print("  nodes %d | edges %d (%d skill->skill from the spine) | gates %d | aliases %d"
           % (len(nodes), len(edges), len(spine), len(gates), len(aliases)))
     if not spine:
